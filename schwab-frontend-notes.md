@@ -318,6 +318,33 @@ All require `Authorization: Bearer <accessToken>` (section 0).
 { accountHash: string; symbol: string; quantity: number } // -> fast-execute response shape
 ```
 
+### `POST /api/v1/subapps/schwab/orders/close`
+
+Sells a long option in one call. Nest cancels the working stop on the contract, then sends the
+sell, so the browser makes one request where it used to make two.
+
+```ts
+// request
+{
+  accountHash: string
+  symbol: string
+  quantity: number
+  stopOrderId?: string          // the working stop, when the desk knows it
+  orderType?: 'MARKET' | 'LIMIT' // default MARKET
+  price?: number                // required for LIMIT
+  slippageTolerance?: number
+}
+// response: fast-execute response plus
+{ canceledOrderIds: string[] }
+```
+
+With no `stopOrderId`, Nest sends the sell straight away. When Schwab refuses that sell, Nest
+looks for resting `SELL_TO_CLOSE` orders on the same contract, cancels them, and sends the sell
+once more.
+
+Every order response (`fast-execute`, `flatten`, `close`, each leg of `reverse`) also carries
+`receivedAt` and `acceptedAt` (epoch ms on Nest). `latencyMs` stays Schwab's own round trip.
+
 ### `POST /api/v1/subapps/schwab/orders/reverse`
 ```ts
 { accountHash: string; closeSymbol: string; openSymbol: string; quantity: number }
@@ -734,6 +761,11 @@ execution legs, so it's accurate through partial fills too — `null` until the 
 `statusDescription` (added 2026-09-09) carries Schwab's human-readable reason on
 `REJECTED`/`CANCELED` — same field on `GET .../orders/working` and `GET /pnl/orders`, see
 Changelog.
+
+Since 2026-12-22 a just-placed order is also followed on its own: Nest reads that one order
+every 300 ms for three seconds, then once a second up to ten seconds, and emits `order-update`
+on each change. On a fill it pushes `account-snapshot` immediately and again 800 ms later.
+Resting stops are left to the regular poll.
 
 ### 10f. Acceptance checks — status
 
@@ -1745,6 +1777,7 @@ Table: `schwab_account_deletion_requests` (unique pending per `user_id`). FE: Se
 
 ## Changelog
 
+- **2026-12-22 (order speed)**: `POST /orders/close` cancels the working stop and sells in one call. Nest caches each user's linked accounts for five minutes, so an order is one Schwab round trip where it was two. Order responses add `receivedAt` and `acceptedAt`. A just-placed order is read every 300 ms until it is final, then `order-update` and `account-snapshot` go out at once.
 - **2026-11-02 (Saturday search before a pull request)**: `yarn bot:backtest --from` requests one `etDateKey` at a time. A wide fixture URL was crashing the dyno. The Saturday job replays the trainer the same way, holds out the last two sessions, and writes `bot_search_ledger` even when nothing wins. It does not start the review agent on a week no candidate beat the book. A merged proposal still applies the six sell numbers to both bots. A winning rule list, cooldown, or entry-window end (`11:00`, `12:00`, `13:00`) is written to the trainer only. No new desk route.
 
 - **2026-11-06 (quote budget)**: `GET /market-data/*` allows 180 requests a minute. The previous 60/min cap was answering the open-position quote poll with 429, so the desk had no bid and no P&L.

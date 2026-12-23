@@ -92,6 +92,14 @@ export class AccountSnapshotService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  /**
+   * Sends one user's balances and positions now, outside the poll cadence.
+   * Called when an order fills so the desk shows the new position at once.
+   */
+  async pushNow(userId: string): Promise<void> {
+    await runAsUser(userId, () => this.pollAndEmit(userId));
+  }
+
   private async pollAllWatchers(): Promise<void> {
     if (this.polling) return;
     this.polling = true;
@@ -114,11 +122,16 @@ export class AccountSnapshotService implements OnModuleInit, OnModuleDestroy {
       });
       // A live manual contract has to stay on the option stream after the
       // ladder recenters, the same way the bot pins its own position.
-      this.streamerPool.peek(userId)?.syncAccountOptionPins(
-        snapshot.positions
-          .filter((position) => position.assetType === 'OPTION' && position.quantity > 0)
-          .map((position) => position.symbol),
-      );
+      this.streamerPool
+        .peek(userId)
+        ?.syncAccountOptionPins(
+          snapshot.positions
+            .filter(
+              (position) =>
+                position.assetType === 'OPTION' && position.quantity > 0,
+            )
+            .map((position) => position.symbol),
+        );
       void this.dailyPnlService.recordEquitySample(
         accountHash,
         snapshot.equity,

@@ -5,6 +5,7 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Logger,
   Param,
   Post,
   Query,
@@ -14,6 +15,7 @@ import { Throttle } from '@nestjs/throttler';
 import { OrderSource } from '@schwab/pnl/enums/order-source.enum';
 import { OrderSourceTagService } from '@schwab/pnl/order-source-tag.service';
 
+import { ClosePositionDto } from './dto/close-position.dto';
 import { FastOrderDto } from './dto/fast-order.dto';
 import { FlattenPositionDto } from './dto/flatten-position.dto';
 import { ReversePositionDto } from './dto/reverse-position.dto';
@@ -31,6 +33,8 @@ import { OrdersService } from './orders.service';
 @Throttle({ default: { limit: 120, ttl: 60000 } })
 @Controller('orders')
 export class OrdersController {
+  private readonly logger = new Logger(OrdersController.name);
+
   constructor(
     private readonly ordersService: OrdersService,
     private readonly orderSourceTagService: OrderSourceTagService,
@@ -40,13 +44,7 @@ export class OrdersController {
   @HttpCode(HttpStatus.OK)
   async executeFastOrder(@Body() dto: FastOrderDto) {
     const result = await this.ordersService.sendDirectOrder(dto);
-    if (result.orderId) {
-      await this.orderSourceTagService.tag(
-        result.orderId,
-        dto.accountHash,
-        OrderSource.MANUAL_LIVE,
-      );
-    }
+    this.tagLater(result.orderId, dto.accountHash);
     return result;
   }
 
@@ -54,13 +52,16 @@ export class OrdersController {
   @HttpCode(HttpStatus.OK)
   async flattenPosition(@Body() dto: FlattenPositionDto) {
     const result = await this.ordersService.flattenPosition(dto);
-    if (result.orderId) {
-      await this.orderSourceTagService.tag(
-        result.orderId,
-        dto.accountHash,
-        OrderSource.MANUAL_LIVE,
-      );
-    }
+    this.tagLater(result.orderId, dto.accountHash);
+    return result;
+  }
+
+  /** Cancels the working stop on a contract and sells it, in one call. */
+  @Post('close')
+  @HttpCode(HttpStatus.OK)
+  async closePosition(@Body() dto: ClosePositionDto) {
+    const result = await this.ordersService.closePosition(dto);
+    this.tagLater(result.orderId, dto.accountHash);
     return result;
   }
 
@@ -68,21 +69,32 @@ export class OrdersController {
   @HttpCode(HttpStatus.OK)
   async reversePosition(@Body() dto: ReversePositionDto) {
     const result = await this.ordersService.reversePosition(dto);
-    if (result.closed?.orderId) {
-      await this.orderSourceTagService.tag(
-        result.closed.orderId,
-        dto.accountHash,
-        OrderSource.MANUAL_LIVE,
-      );
-    }
-    if (result.opened?.orderId) {
-      await this.orderSourceTagService.tag(
-        result.opened.orderId,
-        dto.accountHash,
-        OrderSource.MANUAL_LIVE,
-      );
-    }
+    this.tagLater(result.closed?.orderId, dto.accountHash);
+    this.tagLater(result.opened?.orderId, dto.accountHash);
     return result;
+  }
+
+  /**
+   * Records who placed the order without holding the reply for it.
+   *
+   * The tag is bookkeeping for History. The trader is waiting on the order
+   * result, so the database write runs after the response has gone out. An
+   * untagged order already reads as MANUAL_LIVE, which is what this writes.
+   */
+  private tagLater(
+    orderId: string | null | undefined,
+    accountHash: string,
+  ): void {
+    if (!orderId) return;
+    this.orderSourceTagService
+      .tag(orderId, accountHash, OrderSource.MANUAL_LIVE)
+      .catch((err) =>
+        this.logger.warn(
+          `Order ${orderId} was placed; its source tag was not saved: ${
+            (err as Error).message
+          }`,
+        ),
+      );
   }
 
   /** Lists Schwab account numbers linked to this app + their `hashValue`
