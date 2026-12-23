@@ -2,6 +2,7 @@ import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 
 import { SchwabToken } from '@schwab/auth/entities/schwab-token.entity';
+import { BotState } from '@schwab/bot/entities/bot-state.entity';
 import { SchwabDailyPnl } from '@schwab/pnl/entities/schwab-daily-pnl.entity';
 import { SchwabOrderHistory } from '@schwab/pnl/entities/schwab-order-history.entity';
 import { SchwabOrderSourceTag } from '@schwab/pnl/entities/schwab-order-source-tag.entity';
@@ -23,6 +24,7 @@ const ENTITIES = [
   SchwabOrderHistory,
   SchwabOrderSourceTag,
   SchwabPaperFill,
+  BotState,
 ];
 
 /**

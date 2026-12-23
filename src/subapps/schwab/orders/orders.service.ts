@@ -25,7 +25,11 @@ import { FlattenPositionDto } from './dto/flatten-position.dto';
 import { ReversePositionDto } from './dto/reverse-position.dto';
 import { OrderInstruction, OrderType } from './enums/order-instruction.enum';
 import { applyMarketableLimitOffset } from './marketable-limit.util';
-import { mapWorkingOrders, WorkingOrder } from './working-order.mapper';
+import {
+  mapWorkingOrders,
+  OrderUpdate,
+  WorkingOrder,
+} from './working-order.mapper';
 
 export interface LinkedAccount {
   accountNumber: string;
@@ -36,11 +40,18 @@ export interface LinkedAccount {
  * Schwab's `GET .../orders` only supports filtering by a single `status`
  * value, so "working" is computed client-side across the day's orders
  * instead — a resting STOP can sit in any of these before it fills. */
-const OPEN_ORDER_STATUSES = new Set([
+export const OPEN_ORDER_STATUSES = new Set([
   'WORKING',
   'QUEUED',
   'PENDING_ACTIVATION',
   'ACCEPTED',
+  'NEW',
+  'PENDING_ACKNOWLEDGEMENT',
+  'AWAITING_STOP_CONDITION',
+  'AWAITING_CONDITION',
+  'AWAITING_PARENT_ORDER',
+  'AWAITING_RELEASE_TIME',
+  'AWAITING_MANUAL_REVIEW',
 ]);
 
 /** Schwab's order-placement response has no body — the new order's id is only
@@ -91,7 +102,16 @@ export interface OrderPlacedEvent {
  * when the user links a different brokerage account; a hash missing from the
  * cached list is always re-checked against Schwab before it is refused.
  */
+export interface OrderObservedEvent {
+  accountHash: string;
+  update: OrderUpdate;
+}
+
 const LINKED_ACCOUNTS_TTL_MS = 5 * 60_000;
+/** Longest trade the desk allows is 120 days; a stop can rest that long. */
+const RESTING_LOOKBACK_DAYS = 125;
+/** Window Schwab documents for the orders endpoint. */
+const RESTING_LOOKBACK_FALLBACK_DAYS = 59;
 
 /**
  * Direct, un-reviewed order dispatch: no preview/confirmation round trip.
@@ -108,6 +128,10 @@ export class OrdersService {
   private readonly placedListeners = new Set<
     (event: OrderPlacedEvent) => void
   >();
+  private readonly observedListeners = new Set<
+    (event: OrderObservedEvent) => void
+  >();
+  private restingLookbackDays = RESTING_LOOKBACK_DAYS;
 
   constructor(
     private readonly httpService: HttpService,
@@ -156,6 +180,22 @@ export class OrdersService {
     if (userId) this.linkedAccounts.delete(userId);
   }
 
+  /** Hears every change the order watcher or the poll reads from Schwab. */
+  onOrderObserved(listener: (event: OrderObservedEvent) => void): void {
+    this.observedListeners.add(listener);
+  }
+
+  /** Called by the order watcher and the poll when an order changes. */
+  noteObserved(event: OrderObservedEvent): void {
+    for (const listener of this.observedListeners) {
+      try {
+        listener(event);
+      } catch (error) {
+        this.logger.warn(`Order listener failed: ${error?.message ?? error}`);
+      }
+    }
+  }
+
   /** The fill watcher subscribes here. A listener must not throw. */
   onOrderPlaced(listener: (event: OrderPlacedEvent) => void): void {
     this.placedListeners.add(listener);
@@ -189,7 +229,8 @@ export class OrdersService {
     const payload = {
       orderType: dto.orderType,
       session: 'NORMAL',
-      duration: 'DAY',
+      duration:
+        dto.orderType === OrderType.MARKET ? 'DAY' : dto.duration ?? 'DAY',
       orderStrategyType: 'SINGLE',
       ...((dto.orderType === OrderType.LIMIT ||
         dto.orderType === OrderType.STOP_LIMIT) && {
@@ -422,19 +463,61 @@ export class OrdersService {
 
   /** Raw Schwab orders for "today so far" — Schwab requires an explicit
    * `fromEnteredTime`/`toEnteredTime` window on this endpoint, so this
-   * always looks back to local midnight, which covers every 0DTE order.
-   * Shared by `getWorkingOrders` (section 10b) and the order-update poller
-   * (section 10d), which also needs terminal statuses (FILLED/CANCELED) to
-   * detect fills, not just still-open orders. */
+   * always looks back to local midnight, which covers every order placed
+   * this session. Used by the order-update poller (section 10d), which also
+   * needs terminal statuses (FILLED/CANCELED) to detect fills. Orders resting
+   * from an earlier day come from `getRestingRawOrders`. */
   async getRawOrders(accountHash: string): Promise<any[]> {
     await this.assertAccountHashAllowed(accountHash);
     const fromEnteredTime = new Date();
     fromEnteredTime.setHours(0, 0, 0, 0);
+    return this.fetchRawOrders(accountHash, fromEnteredTime, 200);
+  }
 
+  /**
+   * Orders Schwab still has open, however long ago they were entered.
+   *
+   * A good-till-cancelled stop on a contract months from expiry is entered
+   * once and rests for weeks, so the window reaches back further than the
+   * longest trade the desk allows. Schwab may refuse a window that long; the
+   * first refusal drops this to `RESTING_LOOKBACK_FALLBACK_DAYS` for the life
+   * of the process.
+   */
+  async getRestingRawOrders(accountHash: string): Promise<any[]> {
+    await this.assertAccountHashAllowed(accountHash);
+    const since = () =>
+      new Date(Date.now() - this.restingLookbackDays * 24 * 60 * 60_000);
+    let rawOrders: any[];
+    try {
+      rawOrders = await this.fetchRawOrders(accountHash, since());
+    } catch (error) {
+      const status = error?.response?.status;
+      if (
+        status !== 400 ||
+        this.restingLookbackDays <= RESTING_LOOKBACK_FALLBACK_DAYS
+      ) {
+        throw error;
+      }
+      this.logger.warn(
+        `Schwab refused a ${this.restingLookbackDays} day order window; using ${RESTING_LOOKBACK_FALLBACK_DAYS} days`,
+      );
+      this.restingLookbackDays = RESTING_LOOKBACK_FALLBACK_DAYS;
+      rawOrders = await this.fetchRawOrders(accountHash, since());
+    }
+    return rawOrders.filter((order) =>
+      OPEN_ORDER_STATUSES.has(String(order?.status)),
+    );
+  }
+
+  private async fetchRawOrders(
+    accountHash: string,
+    fromEnteredTime: Date,
+    maxResults?: number,
+  ): Promise<any[]> {
     const response = await firstValueFrom(
       this.httpService.get(`/trader/v1/accounts/${accountHash}/orders`, {
         params: {
-          maxResults: 200,
+          ...(maxResults != null ? { maxResults } : {}),
           fromEnteredTime: fromEnteredTime.toISOString(),
           toEnteredTime: new Date().toISOString(),
         },
@@ -450,7 +533,7 @@ export class OrdersService {
   }
 
   private async workingOrdersFor(accountHash: string): Promise<WorkingOrder[]> {
-    const rawOrders = await this.getRawOrders(accountHash);
+    const rawOrders = await this.getRestingRawOrders(accountHash);
     return mapWorkingOrders(rawOrders).filter((order) =>
       OPEN_ORDER_STATUSES.has(order.status),
     );

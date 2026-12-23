@@ -10,6 +10,7 @@ import { InstrumentSearchQueryDto } from './dto/instrument-search-query.dto';
 import { OptionChainQueryDto } from './dto/option-chain-query.dto';
 import { PriceHistoryQueryDto } from './dto/price-history-query.dto';
 import {
+  MAX_EXPIRATION_DAYS_OUT,
   mapExpirationList,
   osiExpirationToDateKey,
 } from './expiration-chain.mapper';
@@ -54,6 +55,11 @@ export interface InstrumentSearchResponse {
 /** Short TTL so 1–2s FE polls coalesce instead of stampeding Schwab. */
 const CHAIN_CACHE_TTL_MS = 750;
 
+/** Listed expirations move once a day at most. */
+const EXPIRATION_CACHE_TTL_MS = 5 * 60_000;
+/** Far above what 120 days can hold, so the day window is the only limit. */
+const MAX_LISTED_EXPIRATIONS = 200;
+
 interface ChainCacheEntry {
   expiresAt: number;
   value: OptionChainQuote[];
@@ -70,6 +76,10 @@ export class MarketDataService {
   private readonly chainInflight = new Map<
     string,
     Promise<OptionChainQuote[]>
+  >();
+  private readonly expirationCache = new Map<
+    string,
+    { expiresAt: number; value: ExpirationsResponse }
   >();
   /**
    * Underlying price as reported by the last `/chains` fetch, per symbol.
@@ -250,11 +260,22 @@ export class MarketDataService {
       .filter((h): h is InstrumentSearchHit => h != null);
   }
 
+  /**
+   * Every listed expiration from today through 120 calendar days out.
+   *
+   * Listed dates change once a day at most, and every chain request for a
+   * later date checks against this list, so the answer is kept per symbol for
+   * a few minutes and for the current ET day only.
+   */
   async getExpirations(
     query: ExpirationsQueryDto,
   ): Promise<ExpirationsResponse> {
     const symbol = this.resolveOptionSymbol(query.symbol);
     const todayEt = etDateKey();
+    const cacheKey = `${symbol}|${todayEt}`;
+    const cached = this.expirationCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.value;
+
     try {
       const response = await firstValueFrom(
         this.httpService.get('/marketdata/v1/expirationchain', {
@@ -263,13 +284,22 @@ export class MarketDataService {
       );
       const expirations = mapExpirationList(response.data, {
         todayEt,
-        limit: 10,
+        limit: MAX_LISTED_EXPIRATIONS,
+        maxDaysOut: MAX_EXPIRATION_DAYS_OUT,
       });
-      return {
+      const value: ExpirationsResponse = {
         symbol: query.symbol.toUpperCase(),
         expirations,
         asOf: Date.now(),
       };
+      if (expirations.length > 0) {
+        if (this.expirationCache.size > 200) this.expirationCache.clear();
+        this.expirationCache.set(cacheKey, {
+          expiresAt: Date.now() + EXPIRATION_CACHE_TTL_MS,
+          value,
+        });
+      }
+      return value;
     } catch (error) {
       if (error instanceof BadRequestException) throw error;
       this.logger.error(
@@ -401,7 +431,8 @@ export class MarketDataService {
       );
     }
     // Today always allowed for 0DTE back-compat without requiring it to appear
-    // in the calendar fetch (rare Schwab lag). Non-today must be in the ≤10 list.
+    // in the calendar fetch (rare Schwab lag). Any other date must be listed
+    // and inside the 120 day window.
     if (expiration === todayEt) return;
 
     const { expirations } = await this.getExpirations({
@@ -409,7 +440,7 @@ export class MarketDataService {
     });
     if (!expirations.includes(expiration)) {
       throw new BadRequestException(
-        `expiration ${expiration} is not in the nearest listed calendar`,
+        `expiration ${expiration} is not a listed expiration within ${MAX_EXPIRATION_DAYS_OUT} days`,
       );
     }
   }

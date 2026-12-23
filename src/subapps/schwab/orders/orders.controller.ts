@@ -14,6 +14,11 @@ import { Throttle } from '@nestjs/throttler';
 
 import { OrderSource } from '@schwab/pnl/enums/order-source.enum';
 import { OrderSourceTagService } from '@schwab/pnl/order-source-tag.service';
+import {
+  UpDownOrderDto,
+  UpDownPlanQueryDto,
+} from '@schwab/up-down/dto/up-down.dto';
+import { UpDownService } from '@schwab/up-down/up-down.service';
 
 import { ClosePositionDto } from './dto/close-position.dto';
 import { FastOrderDto } from './dto/fast-order.dto';
@@ -38,7 +43,30 @@ export class OrdersController {
   constructor(
     private readonly ordersService: OrdersService,
     private readonly orderSourceTagService: OrderSourceTagService,
+    private readonly upDownService: UpDownService,
   ) {}
+
+  /** What an amount buys on each side right now, for the desk preview. */
+  @Get('up-down/plan')
+  async upDownPlan(@Query() query: UpDownPlanQueryDto) {
+    return this.upDownService.plan(query);
+  }
+
+  /**
+   * Buys a call and a put that expire today. Answers once both sides are
+   * filled or given up on, which takes up to five seconds.
+   */
+  @Post('up-down')
+  @HttpCode(HttpStatus.OK)
+  async upDown(@Body() dto: UpDownOrderDto) {
+    const result = await this.upDownService.execute(dto);
+    for (const leg of result.legs) {
+      for (const orderId of leg.orderIds) {
+        this.tagLater(orderId, dto.accountHash);
+      }
+    }
+    return result;
+  }
 
   @Post('fast-execute')
   @HttpCode(HttpStatus.OK)

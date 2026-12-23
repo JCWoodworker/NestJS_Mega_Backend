@@ -72,7 +72,10 @@ export class SchwabStreamerPool implements OnModuleDestroy {
    * a second holder (e.g. the bot acquiring while a browser tab already has
    * one open) can never be refused.
    */
-  acquire(userId: string, holder: StreamerHolder = 'socket'): SchwabStreamerSession {
+  acquire(
+    userId: string,
+    holder: StreamerHolder = 'socket',
+  ): SchwabStreamerSession {
     const existing = this.sessions.get(userId);
     if (existing) {
       this.holders.get(userId)?.add(holder);

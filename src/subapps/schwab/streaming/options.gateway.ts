@@ -21,7 +21,10 @@ import { PositionSnapshot } from '@schwab/shared/account-data.mapper';
 
 import { OptionTick } from './option-tick.mapper';
 import { SchwabStreamerPool } from './schwab-streamer-pool.service';
-import { SwitchUnderlyingResult } from './schwab-streamer-session';
+import {
+  OptionChartSubscribeResult,
+  SwitchUnderlyingResult,
+} from './schwab-streamer-session';
 
 export interface UnderlyingPricePayload {
   symbol: string;
@@ -292,7 +295,8 @@ export class OptionsGateway
   @SubscribeMessage('subscribe-underlying')
   async handleSubscribeUnderlying(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { symbol: string; force?: boolean; strikeCount?: number },
+    @MessageBody()
+    body: { symbol: string; force?: boolean; strikeCount?: number },
   ): Promise<SwitchUnderlyingResult> {
     const session = this.sessionFor(client);
     if (!session) {
@@ -318,18 +322,25 @@ export class OptionsGateway
   @SubscribeMessage('subscribe-option-chart')
   async handleSubscribeOptionChart(
     @ConnectedSocket() client: Socket,
-    @MessageBody() body: { symbol: string | null },
-  ): Promise<SwitchUnderlyingResult> {
+    @MessageBody()
+    body: { symbol?: string | null; symbols?: Array<string | null> },
+  ): Promise<OptionChartSubscribeResult> {
+    // `symbols` sets the whole list (one chart per open position). `symbol`
+    // is the older single-contract form and means a list of one, or none.
+    const requested = Array.isArray(body?.symbols)
+      ? body.symbols.filter((symbol) => typeof symbol === 'string')
+      : [body?.symbol ?? null];
     const session = this.sessionFor(client);
     if (!session) {
       return {
         status: 'error',
-        symbol: body?.symbol ?? '',
+        symbol: '',
+        symbols: [],
         message: 'No active Schwab streamer session for this connection',
       };
     }
-    this.logger.log(`Client requested option chart: ${body?.symbol}`);
-    return session.subscribeOptionChart(body?.symbol ?? null);
+    this.logger.log(`Client requested option charts: ${requested.join(', ')}`);
+    return session.subscribeOptionCharts(requested);
   }
 
   private sessionFor(client: Socket) {

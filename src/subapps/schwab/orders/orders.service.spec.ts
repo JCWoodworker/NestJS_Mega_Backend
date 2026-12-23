@@ -196,4 +196,68 @@ describe('OrdersService', () => {
     expect(result.canceledOrderIds).toEqual(['61']);
     expect(result.orderId).toBe('900');
   });
+  it('rests a stop until cancelled when asked, and keeps a market order for the day', async () => {
+    const { http, service } = build();
+    await runAsUser('user-1', async () => {
+      await service.sendDirectOrder({
+        accountHash: HASH,
+        symbol: SYMBOL,
+        instruction: OrderInstruction.SELL_TO_CLOSE,
+        quantity: 1,
+        orderType: OrderType.STOP,
+        stopPrice: 1.2,
+        duration: 'GOOD_TILL_CANCEL',
+      });
+      await service.sendDirectOrder({ ...buy, duration: 'GOOD_TILL_CANCEL' });
+      await service.sendDirectOrder({
+        ...buy,
+        orderType: OrderType.STOP,
+        instruction: OrderInstruction.SELL_TO_CLOSE,
+        stopPrice: 1.2,
+      });
+    });
+    expect(http.post.mock.calls[0][1].duration).toBe('GOOD_TILL_CANCEL');
+    expect(http.post.mock.calls[1][1].duration).toBe('DAY');
+    expect(http.post.mock.calls[2][1].duration).toBe('DAY');
+  });
+
+  it('finds a stop entered weeks ago, and shortens the window when Schwab refuses it', async () => {
+    const { http, service } = build();
+    const windowsDays: number[] = [];
+    http.get.mockImplementation((url: string, config?: any) => {
+      if (url.endsWith('/accountNumbers')) {
+        return of({ data: [{ accountNumber: '1', hashValue: HASH }] });
+      }
+      const from = new Date(config.params.fromEnteredTime).getTime();
+      const days = Math.round((Date.now() - from) / 86_400_000);
+      windowsDays.push(days);
+      if (days > 60) {
+        return throwError(() => ({ response: { status: 400, data: {} } }));
+      }
+      return of({
+        data: [
+          {
+            orderId: 71,
+            status: 'WORKING',
+            orderType: 'STOP',
+            stopPrice: 1.2,
+            quantity: 1,
+            enteredTime: '2026-11-30T15:00:00+0000',
+            orderLegCollection: [
+              { instruction: 'SELL_TO_CLOSE', instrument: { symbol: SYMBOL } },
+            ],
+          },
+          { orderId: 72, status: 'FILLED', orderLegCollection: [] },
+        ],
+      });
+    });
+
+    const working = await runAsUser('user-1', async () => {
+      await service.getWorkingOrders(HASH);
+      return service.getWorkingOrders(HASH);
+    });
+
+    expect(working.map((order) => order.orderId)).toEqual(['71']);
+    expect(windowsDays).toEqual([125, 59, 59]);
+  });
 });

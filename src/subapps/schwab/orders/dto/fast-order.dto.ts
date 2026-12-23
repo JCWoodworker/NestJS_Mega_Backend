@@ -1,5 +1,6 @@
 import {
   IsEnum,
+  IsIn,
   IsInt,
   IsNumber,
   IsOptional,
@@ -10,6 +11,9 @@ import {
 } from 'class-validator';
 
 import { OrderInstruction, OrderType } from '../enums/order-instruction.enum';
+
+export const ORDER_DURATIONS = ['DAY', 'GOOD_TILL_CANCEL'] as const;
+export type OrderDuration = (typeof ORDER_DURATIONS)[number];
 
 export class FastOrderDto {
   @IsString()
@@ -48,6 +52,14 @@ export class FastOrderDto {
   @IsNumber()
   @IsPositive()
   stopPrice?: number;
+
+  /**
+   * How long the order rests. Defaults to `DAY`. `GOOD_TILL_CANCEL` keeps a
+   * stop or limit working across sessions; a MARKET order is always `DAY`.
+   */
+  @IsOptional()
+  @IsIn(ORDER_DURATIONS)
+  duration?: OrderDuration;
 
   /** Ignored for STOP/STOP_LIMIT — only applies to marketable LIMIT orders. */
   @IsOptional()

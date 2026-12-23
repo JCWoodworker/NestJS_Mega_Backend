@@ -1,7 +1,4 @@
-import {
-  schwabIndexQuoteSymbol,
-  schwabOptionRoot,
-} from './index-symbol.util';
+import { schwabIndexQuoteSymbol, schwabOptionRoot } from './index-symbol.util';
 
 describe('index symbols', () => {
   it('quotes and charts SPX and SPXW as the index', () => {

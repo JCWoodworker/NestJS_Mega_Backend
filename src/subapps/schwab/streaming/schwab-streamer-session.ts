@@ -20,6 +20,7 @@ import {
   CHART_EQUITY_FIELD_KEYS,
   CHART_OPTIONS_FIELD_KEYS,
 } from './chart-fields';
+import { schwabIndexQuoteSymbol, schwabOptionRoot } from './index-symbol.util';
 import {
   chunkArray,
   computeNearestStrike,
@@ -35,12 +36,12 @@ import {
   LEVEL_ONE_EQUITY_FIELDS,
   LEVEL_ONE_OPTIONS_FIELD_KEYS,
 } from './level-one-fields';
+import {
+  MAX_OPTION_CHARTS,
+  planOptionChartChange,
+} from './option-chart-set.util';
 import { mapOptionTicks, OptionTick } from './option-tick.mapper';
 import { OptionsGateway } from './options.gateway';
-import {
-  schwabIndexQuoteSymbol,
-  schwabOptionRoot,
-} from './index-symbol.util';
 import { buildOsiSymbol } from './osi-symbol.util';
 
 interface StreamerInfo {
@@ -58,6 +59,15 @@ const CONNECT_RETRY_WHEN_UNAUTHENTICATED_MS = 30000;
 export interface SwitchUnderlyingResult {
   status: 'ok' | 'error';
   symbol: string;
+  message?: string;
+}
+
+export interface OptionChartSubscribeResult {
+  status: 'ok' | 'error';
+  /** First streaming contract, kept for clients that track one. */
+  symbol: string;
+  /** Every contract streaming after this request. */
+  symbols: string[];
   message?: string;
 }
 
@@ -177,7 +187,8 @@ export class SchwabStreamerSession {
   >();
   /** OSI symbol of the single tracked-option premium chart (`subscribe-
    * option-chart`, section 9b) - `null` when nothing is subscribed. */
-  private optionChartSymbol: string | null = null;
+  /** Option contracts with a live premium candle stream (up to four). */
+  private readonly optionChartSymbols = new Set<string>();
 
   constructor(
     private readonly userId: string,
@@ -214,9 +225,7 @@ export class SchwabStreamerSession {
       streamStatus: {
         connected: this.loggedIn,
         lastFrameAt: this.lastFrameAt,
-        ...(this.streamStatusReason
-          ? { reason: this.streamStatusReason }
-          : {}),
+        ...(this.streamStatusReason ? { reason: this.streamStatusReason } : {}),
       },
       ladder:
         this.centerStrike !== null
@@ -297,7 +306,9 @@ export class SchwabStreamerSession {
   /** Pin the long options on this user's account. Flat contracts lose only the account pin. */
   syncAccountOptionPins(symbols: string[]): void {
     const next = new Set(
-      symbols.map((symbol) => symbol.trim()).filter((symbol) => symbol.length > 0),
+      symbols
+        .map((symbol) => symbol.trim())
+        .filter((symbol) => symbol.length > 0),
     );
     for (const symbol of next) this.pinOptionSymbol(symbol, 'account');
     for (const symbol of [...this.pinOwners.keys()]) {
@@ -565,13 +576,13 @@ export class SchwabStreamerSession {
     // tracked option chart (if any) here rather than relying on the client
     // to re-send `subscribe-option-chart`, mirroring how LEVELONE_EQUITIES/
     // CHART_EQUITY above are unconditionally re-subscribed on every login.
-    if (this.optionChartSymbol) {
+    if (this.optionChartSymbols.size > 0) {
       this.sendRequest({
         service: 'CHART_OPTIONS',
         command: 'SUBS',
         requestid: this.nextRequestId(),
         parameters: {
-          keys: this.optionChartSymbol,
+          keys: [...this.optionChartSymbols].join(','),
           fields: CHART_OPTIONS_FIELD_KEYS,
         },
       });
@@ -631,11 +642,7 @@ export class SchwabStreamerSession {
       };
     }
 
-    if (
-      this.feedLock &&
-      symbol !== this.feedLock &&
-      !opts?.ignoreLock
-    ) {
+    if (this.feedLock && symbol !== this.feedLock && !opts?.ignoreLock) {
       return {
         status: 'error',
         symbol,
@@ -756,50 +763,81 @@ export class SchwabStreamerSession {
   }
 
   /**
-   * Starts/swaps/stops the single tracked-option premium chart stream
-   * (`subscribe-option-chart`, section 9b) - shared across all connected
-   * clients, last request wins, mirroring `switchUnderlying`'s pattern.
-   * Independent of the underlying's own `CHART_EQUITY` stream, which is
-   * started/swapped automatically alongside `subscribe-underlying` and
-   * isn't affected by this call.
+   * Sets which option contracts have a premium candle stream
+   * (`subscribe-option-chart`, section 9b): one per open position, up to four.
+   * The request replaces the whole set. Contracts already streaming are left
+   * running and only the difference goes to Schwab. Independent of the
+   * underlying's own `CHART_EQUITY` stream.
    */
-  async subscribeOptionChart(
-    requestedSymbol: string | null,
-  ): Promise<SwitchUnderlyingResult> {
-    const symbol = requestedSymbol?.toUpperCase()?.trim() || null;
+  async subscribeOptionCharts(
+    requestedSymbols: ReadonlyArray<string | null | undefined>,
+  ): Promise<OptionChartSubscribeResult> {
+    const plan = planOptionChartChange(
+      this.optionChartSymbols,
+      requestedSymbols,
+    );
+    const answer = (
+      status: 'ok' | 'error',
+      symbols: string[],
+      message?: string,
+    ): OptionChartSubscribeResult => ({
+      status,
+      symbol: symbols[0] ?? '',
+      symbols,
+      ...(message ? { message } : {}),
+    });
 
-    if (symbol === this.optionChartSymbol) {
-      return { status: 'ok', symbol: symbol ?? '' };
+    if (!plan.add.length && !plan.remove.length) {
+      return answer(
+        'ok',
+        plan.next,
+        plan.dropped.length
+          ? `Only ${MAX_OPTION_CHARTS} option charts stream at once`
+          : undefined,
+      );
     }
 
     if (!this.loggedIn) {
-      return {
-        status: 'error',
-        symbol: symbol ?? '',
-        message: 'Streamer not connected to Schwab yet',
-      };
+      return answer(
+        'error',
+        [...this.optionChartSymbols],
+        'Streamer not connected to Schwab yet',
+      );
     }
 
-    if (this.optionChartSymbol) {
+    if (plan.remove.length) {
       this.sendRequest({
         service: 'CHART_OPTIONS',
         command: 'UNSUBS',
         requestid: this.nextRequestId(),
-        parameters: { keys: this.optionChartSymbol },
+        parameters: { keys: plan.remove.join(',') },
       });
     }
 
-    if (symbol) {
+    if (plan.add.length) {
+      // ADD leaves the contracts already streaming untouched; SUBS would
+      // replace the whole list.
       this.sendRequest({
         service: 'CHART_OPTIONS',
-        command: 'SUBS',
+        command:
+          this.optionChartSymbols.size > plan.remove.length ? 'ADD' : 'SUBS',
         requestid: this.nextRequestId(),
-        parameters: { keys: symbol, fields: CHART_OPTIONS_FIELD_KEYS },
+        parameters: {
+          keys: plan.add.join(','),
+          fields: CHART_OPTIONS_FIELD_KEYS,
+        },
       });
     }
 
-    this.optionChartSymbol = symbol;
-    return { status: 'ok', symbol: symbol ?? '' };
+    this.optionChartSymbols.clear();
+    for (const symbol of plan.next) this.optionChartSymbols.add(symbol);
+    return answer(
+      'ok',
+      plan.next,
+      plan.dropped.length
+        ? `Only ${MAX_OPTION_CHARTS} option charts stream at once`
+        : undefined,
+    );
   }
 
   private handleChartEquityCandles(candles: Array<Record<string, any>>): void {
@@ -819,7 +857,14 @@ export class SchwabStreamerSession {
 
   private handleChartOptionCandles(candles: Array<Record<string, any>>): void {
     for (const raw of candles) {
-      const candle = mapChartOptionCandle(raw, this.optionChartSymbol ?? '');
+      // Every candle carries its own contract key; the fallback only matters
+      // when exactly one contract is streaming.
+      const candle = mapChartOptionCandle(
+        raw,
+        this.optionChartSymbols.size === 1
+          ? [...this.optionChartSymbols][0]
+          : '',
+      );
       if (!candle) {
         this.logger.warn(
           `Dropped structurally invalid CHART_OPTIONS candle: ${JSON.stringify(

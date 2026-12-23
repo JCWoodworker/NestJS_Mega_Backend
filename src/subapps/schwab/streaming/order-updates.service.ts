@@ -10,7 +10,11 @@ import { ConfigType } from '@nestjs/config';
 
 import schwabConfig from '@schwab/config/schwab.config';
 import { OrderType } from '@schwab/orders/enums/order-instruction.enum';
-import { OrderPlacedEvent, OrdersService } from '@schwab/orders/orders.service';
+import {
+  OPEN_ORDER_STATUSES,
+  OrderPlacedEvent,
+  OrdersService,
+} from '@schwab/orders/orders.service';
 import {
   mapOrderUpdate,
   OrderUpdate,
@@ -47,6 +51,14 @@ const FAST_WATCH_MAX_MS = 10_000;
 /** Schwab can post the position a moment after it reports the fill. */
 const POSITION_RECHECK_MS = 800;
 
+/**
+ * Orders entered on an earlier day (a good-till-cancelled stop) are outside
+ * the regular poll's window. They are found once a day and then read one by
+ * one on every fifth poll, so a fill on one still reaches the desk.
+ */
+const CARRIED_CHECK_EVERY_POLLS = 5;
+const CARRIED_RETRY_MS = 60_000;
+
 const sleep = (ms: number) =>
   new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -71,6 +83,12 @@ export class OrderUpdatesService implements OnModuleInit, OnModuleDestroy {
    * a bare orderId key could suppress one user's update as a duplicate of
    * another user's. */
   private lastSeen = new Map<string, string>();
+  /** userId -> ids of open orders entered before today's poll window. */
+  private readonly carried = new Map<string, Set<string>>();
+  /** userId -> local day the carried orders were last looked up. */
+  private readonly carriedFoundOn = new Map<string, string>();
+  private readonly carriedRetryAt = new Map<string, number>();
+  private pollCount = 0;
   /** `${accountHash}:${orderId}` for orders the fast watcher is following. */
   private readonly watching = new Set<string>();
   private destroyed = false;
@@ -170,6 +188,7 @@ export class OrderUpdatesService implements OnModuleInit, OnModuleDestroy {
     if (this.lastSeen.get(seenKey) === fingerprint) return;
 
     this.lastSeen.set(seenKey, fingerprint);
+    this.ordersService.noteObserved({ accountHash, update });
     this.optionsGateway.emitOrderUpdate(userId, {
       ...update,
       accountHash,
@@ -198,6 +217,7 @@ export class OrderUpdatesService implements OnModuleInit, OnModuleDestroy {
   private async pollAllWatchers(): Promise<void> {
     if (this.polling) return;
     this.polling = true;
+    this.pollCount += 1;
     try {
       for (const userId of this.streamerPool.activeUserIds()) {
         await runAsUser(userId, () => this.pollAndEmit(userId));
@@ -207,15 +227,72 @@ export class OrderUpdatesService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
+  /** Keeps orders from earlier days in step with Schwab. */
+  private async followCarriedOrders(
+    userId: string,
+    accountHash: string,
+    todayIds: Set<string>,
+  ): Promise<void> {
+    if ((this.carriedRetryAt.get(userId) ?? 0) > Date.now()) return;
+    const today = new Date().toDateString();
+    let carried = this.carried.get(userId);
+
+    if (this.carriedFoundOn.get(userId) !== today || !carried) {
+      const resting = await this.ordersService.getRestingRawOrders(accountHash);
+      carried = new Set<string>();
+      for (const rawOrder of resting) {
+        const update = mapOrderUpdate(rawOrder);
+        if (!update.orderId || todayIds.has(update.orderId)) continue;
+        carried.add(update.orderId);
+        this.publish(userId, accountHash, rawOrder, update);
+      }
+      this.carried.set(userId, carried);
+      this.carriedFoundOn.set(userId, today);
+      return;
+    }
+
+    if (!carried.size || this.pollCount % CARRIED_CHECK_EVERY_POLLS !== 0) {
+      return;
+    }
+    for (const orderId of [...carried]) {
+      if (todayIds.has(orderId)) {
+        carried.delete(orderId);
+        continue;
+      }
+      const rawOrder = await this.ordersService.getRawOrder(
+        accountHash,
+        orderId,
+      );
+      const update = mapOrderUpdate(rawOrder);
+      if (!update.orderId) continue;
+      this.publish(userId, accountHash, rawOrder, update);
+      if (!OPEN_ORDER_STATUSES.has(update.status)) carried.delete(orderId);
+    }
+  }
+
   private async pollAndEmit(userId: string): Promise<void> {
     try {
       const accountHash = await this.accountResolver.resolve();
       const rawOrders = await this.ordersService.getRawOrders(accountHash);
 
+      const todayIds = new Set<string>();
       for (const rawOrder of rawOrders) {
         const update = mapOrderUpdate(rawOrder);
         if (!update.orderId) continue;
+        todayIds.add(update.orderId);
         this.publish(userId, accountHash, rawOrder, update);
+      }
+      try {
+        await this.followCarriedOrders(userId, accountHash, todayIds);
+      } catch (err) {
+        // Today's orders are already out; try the older ones again in a minute
+        // so a refusal here does not cost a Schwab call on every poll.
+        this.carriedRetryAt.set(userId, Date.now() + CARRIED_RETRY_MS);
+        this.logger.warn(
+          `Resting-order check failed for user ${userId}: ${
+            err?.response?.data?.message || err.message
+          }`,
+        );
       }
     } catch (err) {
       const message = err?.response?.data?.message || err.message;

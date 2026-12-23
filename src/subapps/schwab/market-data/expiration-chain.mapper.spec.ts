@@ -1,4 +1,5 @@
 import {
+  addDaysToDateKey,
   mapExpirationList,
   osiExpirationToDateKey,
 } from './expiration-chain.mapper';
@@ -43,6 +44,29 @@ describe('mapExpirationList', () => {
     );
     expect(dates).toHaveLength(10);
     expect(dates[0]).toBe('2026-09-04');
+  });
+});
+
+describe('mapExpirationList with a day window', () => {
+  it('keeps the 120th day and drops the 121st', () => {
+    const dates = mapExpirationList(
+      {
+        expirationList: [
+          { expirationDate: '2026-12-22' },
+          { expirationDate: '2027-03-19' },
+          { expirationDate: '2027-04-21' },
+          { expirationDate: '2027-04-22' },
+          { expirationDate: '2027-06-18' },
+        ],
+      },
+      { todayEt: '2026-12-22', limit: 200, maxDaysOut: 120 },
+    );
+    expect(dates).toEqual(['2026-12-22', '2027-03-19', '2027-04-21']);
+  });
+
+  it('adds days across a month and a year end', () => {
+    expect(addDaysToDateKey('2026-12-22', 120)).toBe('2027-04-21');
+    expect(addDaysToDateKey('2026-02-27', 2)).toBe('2026-03-01');
   });
 });
 

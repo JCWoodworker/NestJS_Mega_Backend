@@ -1775,8 +1775,119 @@ Basic (and admin) users can request deletion; admins fulfill with the same purge
 
 Table: `schwab_account_deletion_requests` (unique pending per `user_id`). FE: Settings → Delete account; Admin → Deletions tab.
 
+## 17. New desk contract (2026-12-22)
+
+### 17a. Expirations out to 120 days
+
+`GET /market-data/expirations?symbol=` returns every listed expiration from today through 120
+calendar days out (it returned the nearest 10). Same shape: `{ symbol, expirations: string[], asOf }`.
+`GET /market-data/chain?expiration=` accepts any date in that list. Nest keeps the list per symbol
+for five minutes.
+
+### 17b. Up to four option chart streams
+
+`subscribe-option-chart` now takes the whole list of contracts to chart, one per open position:
+
+```ts
+// client -> server
+{ symbols: string[] }        // replaces the list; [] stops all; at most 4 are kept
+{ symbol: string | null }    // older form, still accepted: a list of one, or none
+// ack
+{ status: 'ok' | 'error'; symbol: string; symbols: string[]; message?: string }
+```
+
+Contracts already streaming are left running; only the difference is sent to Schwab. Each
+`chart-candle` with `assetType: 'OPTION'` carries its own `symbol`, so the desk routes candles by
+that field.
+
+### 17c. Stops that rest until cancelled
+
+`POST /orders/fast-execute` accepts `duration?: 'DAY' | 'GOOD_TILL_CANCEL'` (default `DAY`). A
+MARKET order is always `DAY`. `GET /orders/working` now returns open orders entered on earlier
+days too (it looked back to midnight only), so a stop placed last week is drawn after a reload.
+Nest asks Schwab for 125 days of orders and drops to 59 days when Schwab refuses the longer
+window. `order-update` also covers those older orders: they are found once a day and re-read on
+every fifth poll.
+
+### 17d. UP & DOWN
+
+One amount, split in half, buys a call and a put that expire today. Each side takes the closest
+out-of-the-money strike its half buys. Cost per contract is ask x 100 plus the $0.65 commission.
+A strike with no bid is skipped.
+
+`GET /orders/up-down/plan?symbol=SPY&amount=100`
+
+```ts
+{
+  symbol: string
+  expiration: string            // today, New York, YYYY-MM-DD
+  amount: number
+  half: number
+  commissionPerContract: number
+  underlyingPrice: number | null
+  levels: Array<{
+    level: number               // 0 = Nearest, then up to 3 more
+    label: string               // 'Nearest' | '+2' | '+2 / +3' (call / put strikes past nearest)
+    call: UpDownLeg
+    put: UpDownLeg
+    totalCost: number
+    contracts: number
+  }>
+  reason: string | null         // why `levels` is empty
+  asOf: number
+}
+// UpDownLeg
+{
+  side: 'CALL' | 'PUT'; symbol: string; strike: number; bid: number; ask: number
+  quantity: number; costPerContract: number; cost: number
+  strikesFromMoney: number; strikesPastNearest: number
+}
+```
+
+A level after Nearest is the next strike where that side buys more contracts than the level
+before it. The sides step out independently; a side with no further step stays on its last one.
+
+`POST /orders/up-down`
+
+```ts
+// request: the legs of the chosen level, priced at the ask shown
+{
+  accountHash: string
+  symbol: string
+  amount: number
+  legs: [{ symbol: string; quantity: number; price: number }, { ... }]  // one call, one put
+}
+// response, after both sides are filled or given up on (up to 5 s)
+{
+  status: 'FILLED' | 'PARTIAL' | 'NONE'
+  symbol: string; amount: number; half: number
+  legs: Array<{
+    side: 'CALL' | 'PUT'; symbol: string
+    requestedQuantity: number; filledQuantity: number
+    averageFillPrice: number | null
+    cost: number                // premium plus commission on what filled
+    lastLimit: number
+    orderIds: string[]
+    status: 'FILLED' | 'PARTIAL' | 'UNFILLED' | 'REJECTED'
+    message: string | null
+  }>
+  totalCost: number
+  receivedAt: number; acceptedAt: number; finishedAt: number
+}
+```
+
+Nest refuses the order (400) unless there is exactly one call and one put on `symbol`, both expire
+today, and each side's `quantity x (price x 100 + 0.65)` is inside half of `amount`. It answers 409
+while the bot has the desk. Both sides go out together as limits at `price`. A side still open
+after 0.7 s is checked against the current ask: when the ask is higher and still inside the half,
+its order is cancelled and sent again at that ask for as many contracts as the half still buys.
+After 5 s anything unfilled is cancelled. Fills arrive on `order-update` and `account-snapshot` as
+they happen. The Sim lane does not call this endpoint; it fills the planned legs at the ask on the
+desk and counts the same commission.
+
 ## Changelog
 
+- **2026-12-22 (new desk)**: expirations out to 120 days; `subscribe-option-chart` takes up to four contracts; `fast-execute` accepts `duration` for stops that rest until cancelled and `GET /orders/working` reaches back past today; `GET /orders/up-down/plan` and `POST /orders/up-down` (section 17).
 - **2026-12-22 (order speed)**: `POST /orders/close` cancels the working stop and sells in one call. Nest caches each user's linked accounts for five minutes, so an order is one Schwab round trip where it was two. Order responses add `receivedAt` and `acceptedAt`. A just-placed order is read every 300 ms until it is final, then `order-update` and `account-snapshot` go out at once.
 - **2026-11-02 (Saturday search before a pull request)**: `yarn bot:backtest --from` requests one `etDateKey` at a time. A wide fixture URL was crashing the dyno. The Saturday job replays the trainer the same way, holds out the last two sessions, and writes `bot_search_ledger` even when nothing wins. It does not start the review agent on a week no candidate beat the book. A merged proposal still applies the six sell numbers to both bots. A winning rule list, cooldown, or entry-window end (`11:00`, `12:00`, `13:00`) is written to the trainer only. No new desk route.
 
