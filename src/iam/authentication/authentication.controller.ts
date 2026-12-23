@@ -18,6 +18,7 @@ import { SignUpDto } from '@iam/authentication/dto/sign-up.dto';
 import { ActiveUser } from '@iam/decorators/active-user.decorator';
 import { Auth } from '@iam/decorators/auth.decorator';
 import { AuthType } from '@iam/enums/auth-type.enum';
+import { ActiveUserData } from '@iam/interfaces/active-user-data.interface';
 
 /**
  * These three are the app's only unauthenticated write endpoints, so they are
@@ -27,7 +28,7 @@ import { AuthType } from '@iam/enums/auth-type.enum';
  *
  * Limits are per-IP (the throttler's default tracker) and chosen against real
  * usage rather than round numbers — a human signs up once, mistypes a
- * password a handful of times, and refreshes a token every 15 minutes.
+ * password a handful of times, and refreshes a token when it nears expiry.
  */
 @Auth(AuthType.None)
 @Controller()
@@ -97,16 +98,16 @@ export class AuthenticationController {
    * Revokes the caller's refresh token so signing out ends the session
    * server-side rather than only clearing browser storage.
    *
-   * Note that refresh tokens are stored one row per user, so this ends every
-   * session for that account, not just the calling device. Their access tokens
-   * stay valid until they expire — this stops the session from being renewed,
-   * it is not an immediate kill switch.
+   * Refresh tokens are stored one row per device, so this ends the calling
+   * device's session and leaves the others signed in. The access token stays
+   * valid until it expires — this stops the session from being renewed, it is
+   * not an immediate kill switch.
    */
   @Auth(AuthType.Bearer)
   @HttpCode(HttpStatus.OK)
   @Post('sign-out')
-  async signOut(@ActiveUser('sub') userId: string) {
-    return this.authService.signOut(userId);
+  async signOut(@ActiveUser() user: ActiveUserData) {
+    return this.authService.signOut(user.sub, user.sid);
   }
 
   // This code can be used for http only cookies

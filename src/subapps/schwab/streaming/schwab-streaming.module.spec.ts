@@ -1,6 +1,7 @@
 import { Test } from '@nestjs/testing';
 import { getRepositoryToken } from '@nestjs/typeorm';
 
+import { SchwabAuthEvent } from '@schwab/auth/entities/schwab-auth-event.entity';
 import { SchwabToken } from '@schwab/auth/entities/schwab-token.entity';
 import { BotState } from '@schwab/bot/entities/bot-state.entity';
 import { SchwabDailyPnl } from '@schwab/pnl/entities/schwab-daily-pnl.entity';
@@ -17,6 +18,7 @@ import { SchwabStreamingModule } from './schwab-streaming.module';
 
 const ENTITIES = [
   SchwabToken,
+  SchwabAuthEvent,
   SchwabTransaction,
   SchwabTradeFill,
   SchwabRealizedTrade,

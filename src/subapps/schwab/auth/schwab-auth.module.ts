@@ -11,6 +11,7 @@ import {
 import { OrdersModule } from '@schwab/orders/orders.module';
 import { SchwabSharedModule } from '@schwab/shared/schwab-shared.module';
 
+import { SchwabAuthEvent } from './entities/schwab-auth-event.entity';
 import { SchwabToken } from './entities/schwab-token.entity';
 import { SchwabAuthController } from './schwab-auth.controller';
 import { SchwabAuthService } from './schwab-auth.service';
@@ -18,7 +19,7 @@ import { SchwabAuthService } from './schwab-auth.service';
 @Module({
   imports: [
     ConfigModule.forFeature(schwabConfig),
-    TypeOrmModule.forFeature([SchwabToken]),
+    TypeOrmModule.forFeature([SchwabToken, SchwabAuthEvent]),
     // Plain client (no baseURL/interceptor): token exchange/refresh calls
     // use Basic auth against an absolute tokenUrl, not a Bearer token.
     HttpModule.register({

@@ -9,6 +9,7 @@ import jwtConfig from '@iam/config/jwt.config';
 import emailConfig from '@iam/email/email.config';
 import { EmailService } from '@iam/email/email.service';
 
+import { SchwabAuthEvent } from '@schwab/auth/entities/schwab-auth-event.entity';
 import { SchwabToken } from '@schwab/auth/entities/schwab-token.entity';
 import { BotCapitalEvent } from '@schwab/bot/entities/bot-capital-event.entity';
 import { BotDailyReport } from '@schwab/bot/entities/bot-daily-report.entity';
@@ -40,6 +41,7 @@ const mockRepository = {
 const entities = [
   Users,
   SchwabToken,
+  SchwabAuthEvent,
   BotState,
   BotSettings,
   BotTrade,

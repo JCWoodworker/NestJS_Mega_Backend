@@ -34,8 +34,21 @@ export class SchwabToken {
   @Column({ type: 'timestamptz', name: 'access_token_expires_at' })
   accessTokenExpiresAt: Date;
 
+  /**
+   * 7 days after `authorizedAt`, and not moved by a refresh. On rows from
+   * before `authorizedAt` existed this is whatever the last refresh wrote,
+   * so it is not a deadline there.
+   */
   @Column({ type: 'timestamptz', name: 'refresh_token_expires_at' })
   refreshTokenExpiresAt: Date;
+
+  /**
+   * When the user last completed Schwab's consent screen. Schwab ends the
+   * login 7 days after this however often the token is refreshed. Null on
+   * rows connected before this column existed.
+   */
+  @Column({ type: 'timestamptz', name: 'authorized_at', nullable: true })
+  authorizedAt: Date | null;
 
   /**
    * Cached from `SchwabAccountResolver.resolve()`, not authoritative — the

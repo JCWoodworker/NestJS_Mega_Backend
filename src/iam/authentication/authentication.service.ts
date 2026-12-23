@@ -19,7 +19,6 @@ import { isDisposableEmail } from '@iam/authentication/disposable-email.util';
 import { RefreshTokenDto } from '@iam/authentication/dto/refresh-token.dto';
 import { SignInDto } from '@iam/authentication/dto/sign-in.dto';
 import { SignUpDto } from '@iam/authentication/dto/sign-up.dto';
-import { InvalidateRefreshTokenError } from '@iam/authentication/refresh-token-storage/invalidate-refresh-token-error';
 import { RefreshTokensService } from '@iam/authentication/refresh-token-storage/refresh-token-storage.service';
 import {
   isSignupSource,
@@ -171,6 +170,10 @@ export class AuthenticationService {
           // issued before this claim existed keep working; once they have all
           // expired this marker can become mandatory.
           purpose: ACCESS_TOKEN_PURPOSE,
+          // Ties this access token to its renewal token, so sign-out can end
+          // this device's session only. Not named `refreshTokenId`: the
+          // access-token guard rejects any token carrying that claim.
+          sid: refreshTokenId,
         },
       ),
       this.signToken<Partial<ActiveUserData>>(
@@ -184,6 +187,7 @@ export class AuthenticationService {
     await this.refreshTokenStorageService.insertRefreshToken(
       user.id,
       refreshTokenId,
+      new Date(Date.now() + this.jwtConfiguration.refreshTokenTtl * 1000),
     );
 
     // TODO: return user's business access as well?
@@ -203,15 +207,29 @@ export class AuthenticationService {
   }
 
   /**
-   * Drops the caller's stored refresh token, so the session cannot be renewed
-   * once the current access token expires.
+   * Drops the calling device's stored refresh token, so that session cannot
+   * be renewed once the current access token expires. The user's other
+   * devices stay signed in.
+   *
+   * An access token issued before sessions were per device carries no
+   * session id. Signing out with one ends every session, as it used to.
    *
    * Idempotent — a second call, or one from a session whose row was already
    * rotated away, succeeds rather than erroring, since the caller's intent is
    * satisfied either way and the frontend clears local state regardless.
    */
-  async signOut(userId: string): Promise<{ message: string }> {
-    await this.refreshTokenStorageService.invalidateRefreshToken(userId);
+  async signOut(
+    userId: string,
+    sessionId?: string,
+  ): Promise<{ message: string }> {
+    if (sessionId) {
+      await this.refreshTokenStorageService.invalidateSession(
+        userId,
+        sessionId,
+      );
+    } else {
+      await this.refreshTokenStorageService.invalidateRefreshToken(userId);
+    }
     return { message: 'Signed out' };
   }
 
@@ -300,55 +318,60 @@ export class AuthenticationService {
     );
   }
 
+  /**
+   * Exchanges a renewal token for a new pair.
+   *
+   * Answers 401 only when the token itself is refused: bad signature,
+   * expired, already replaced, or the account may no longer sign in. A
+   * database fault is left to surface as a 500. The browser signs the user
+   * out on a 401 and keeps the session on anything else, so a passing fault
+   * reported as 401 would end a good session.
+   */
   async refreshTokens(refreshTokenDto: RefreshTokenDto) {
+    let claims: Pick<ActiveUserData, 'sub'> & { refreshTokenId?: string };
     try {
-      const { sub, refreshTokenId } = await this.jwtService.verifyAsync<
-        Pick<ActiveUserData, 'sub'> & { refreshTokenId: string }
-      >(refreshTokenDto.refreshToken, {
+      claims = await this.jwtService.verifyAsync(refreshTokenDto.refreshToken, {
         secret: this.jwtConfiguration.secret,
         issuer: this.jwtConfiguration.issuer,
         audience: this.jwtConfiguration.audience,
       });
-      const user = await this.usersRepository.findOneByOrFail({
-        id: sub,
-      });
-      await this.allowlistService.assertCanAuthenticate(user.email, user);
-      const isValid =
-        await this.refreshTokenStorageService.validateRefreshToken(
-          user.id,
-          refreshTokenId,
-        );
-
-      if (isValid) {
-        await this.refreshTokenStorageService.invalidateRefreshToken(user.id);
-      } else {
-        throw new Error('Invalid refresh token');
-      }
-      const authData = await this.generateTokens(user);
-
-      const userBusinessAccess = await this.usersAndBusinessesRepository.find({
-        where: { user_id: user.id },
-      });
-      const businessIds = userBusinessAccess.map(
-        (access) => access.business_id,
-      );
-
-      if (userBusinessAccess.length === 0) {
-        return { authData };
-      }
-
-      const businesses = await this.getUserBusinessesAndRelations(businessIds);
-
-      return { authData, businesses };
-    } catch (err) {
-      if (err instanceof UnauthorizedException) {
-        throw err;
-      }
-      if (err instanceof InvalidateRefreshTokenError) {
-        throw new UnauthorizedException('Access denied');
-      }
+    } catch {
       throw new UnauthorizedException();
     }
+    if (!claims?.sub || !claims.refreshTokenId) {
+      throw new UnauthorizedException();
+    }
+
+    const user = await this.usersRepository.findOneBy({ id: claims.sub });
+    if (!user) {
+      throw new UnauthorizedException();
+    }
+    await this.allowlistService.assertCanAuthenticate(user.email, user);
+
+    // Spends this device's token only. The row is kept for a short grace
+    // period, so a second request already on its way with the same token
+    // is renewed as well rather than signed out.
+    const isValid = await this.refreshTokenStorageService.redeemRefreshToken(
+      user.id,
+      claims.refreshTokenId,
+    );
+    if (!isValid) {
+      throw new UnauthorizedException();
+    }
+    const authData = await this.generateTokens(user);
+
+    const userBusinessAccess = await this.usersAndBusinessesRepository.find({
+      where: { user_id: user.id },
+    });
+    const businessIds = userBusinessAccess.map((access) => access.business_id);
+
+    if (userBusinessAccess.length === 0) {
+      return { authData };
+    }
+
+    const businesses = await this.getUserBusinessesAndRelations(businessIds);
+
+    return { authData, businesses };
   }
 
   async getUserBusinessesAndRelations(businessIds: number[]) {

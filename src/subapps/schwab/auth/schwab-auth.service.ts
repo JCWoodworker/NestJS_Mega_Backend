@@ -11,7 +11,7 @@ import { Cron, CronExpression } from '@nestjs/schedule';
 import { InjectRepository } from '@nestjs/typeorm';
 import { randomBytes, createHash } from 'crypto';
 import { firstValueFrom } from 'rxjs';
-import { Repository } from 'typeorm';
+import { LessThan, Repository } from 'typeorm';
 
 import schwabConfig from '@schwab/config/schwab.config';
 import { OrdersService } from '@schwab/orders/orders.service';
@@ -20,8 +20,17 @@ import { runAsUser } from '@schwab/shared/schwab-user-context';
 
 import { getAllowedOrigins } from '@utils/allowed-origins';
 
-import { classifySchwabAuthFailure } from './schwab-auth-failure.util';
+import {
+  SchwabAuthEvent,
+  SchwabAuthEventKind,
+} from './entities/schwab-auth-event.entity';
 import { SchwabToken } from './entities/schwab-token.entity';
+import {
+  describeSchwabAuthError,
+  isRefusedRefresh,
+  SchwabReauthRequiredError,
+  SchwabRefreshRefusedError,
+} from './schwab-auth-failure.util';
 import { decryptToken, encryptToken } from './token-encryption.util';
 
 interface StatePayload {
@@ -47,7 +56,58 @@ interface SchwabTokenResponse {
   scope?: string;
 }
 
-const REFRESH_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60;
+/**
+ * Schwab ends a login 7 days after the user authorized it. Refreshing the
+ * access token does not move that date.
+ */
+const SCHWAB_LOGIN_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
+/**
+ * A refresh refused this close to the 7-day date is the login ending, not a
+ * passing fault, so it is not retried.
+ */
+const LOGIN_DEADLINE_MARGIN_MS = 5 * 60 * 1000;
+/**
+ * A stored login is given up on only after this many refusals in a row,
+ * spread over at least this long. One refusal used to delete it.
+ */
+const REFUSALS_BEFORE_REAUTH = 3;
+const REFUSAL_WINDOW_MS = 2 * 60 * 1000;
+/** Wait between refresh attempts after a refusal. */
+const REFUSAL_RETRY_MS = 60 * 1000;
+/** At most one `refresh_failed` event per user in this long. */
+const FAILED_EVENT_SPACING_MS = 5 * 60 * 1000;
+const AUTH_EVENT_RETENTION_MS = 60 * 24 * 60 * 60 * 1000;
+const AUTH_EVENT_PRUNE_SPACING_MS = 24 * 60 * 60 * 1000;
+
+const NOT_CONNECTED_MESSAGE =
+  'Schwab account is not connected yet. Visit /auth/connect first.';
+
+const ERROR_EVENT_KINDS: ReadonlySet<SchwabAuthEventKind> = new Set([
+  'refresh_refused',
+  'refresh_failed',
+  'reauth_required',
+]);
+
+interface RefusalState {
+  count: number;
+  firstAt: number;
+  nextAttemptAt: number;
+  detail: string;
+}
+
+export interface SchwabConnectionStatus {
+  connected: boolean;
+  /** When the current 30-minute access token ends. Not the login. */
+  expiresAt: string | null;
+  accountHash: string | null;
+  /**
+   * When Schwab will end this login: 7 days after it was authorized. Null
+   * when not connected, and for a login authorized before this was recorded.
+   */
+  reauthBy: string | null;
+  /** The most recent refresh problem that has not since been cleared. */
+  lastRefreshError: { at: string; message: string } | null;
+}
 /** How long a user has to complete the Schwab login/consent screen before
  * the `state` round-trip is rejected as expired. */
 const PENDING_AUTHORIZATION_TTL_MS = 10 * 60 * 1000;
@@ -75,10 +135,16 @@ export class SchwabAuthService {
   /** Single-flight guard — see `refreshAccessTokenOnce` for why this exists. */
   private readonly refreshPromises = new Map<string, Promise<string>>();
   private readonly cachedAccountHashes = new Map<string, string>();
+  /** Refusals in a row per user, cleared by the next refresh that works. */
+  private readonly refusals = new Map<string, RefusalState>();
+  private readonly lastFailedEventAt = new Map<string, number>();
+  private lastEventPruneAt = 0;
 
   constructor(
     @InjectRepository(SchwabToken)
     private readonly tokenRepository: Repository<SchwabToken>,
+    @InjectRepository(SchwabAuthEvent)
+    private readonly eventRepository: Repository<SchwabAuthEvent>,
     private readonly httpService: HttpService,
     @Inject(forwardRef(() => OrdersService))
     private readonly ordersService: OrdersService,
@@ -162,8 +228,11 @@ export class SchwabAuthService {
     await this.persistTokenResponse(
       pending.userId,
       tokenResponse,
+      'authorization',
       existing?.id,
     );
+    this.refusals.delete(pending.userId);
+    await this.recordEvent(pending.userId, 'connected', null);
 
     return pending.returnTo || this.config.redirectSuccessUrl;
   }
@@ -217,7 +286,9 @@ export class SchwabAuthService {
         continue;
       }
       try {
-        await this.refreshAccessTokenOnce(token);
+        // By user id, not with this row: a refresh on the request path may
+        // have replaced the row's refresh token since `find()` read it.
+        await this.refreshAccessTokenOnce(token.userId);
         this.logger.log(
           `Proactively refreshed Schwab access token for user ${token.userId}`,
         );
@@ -228,6 +299,8 @@ export class SchwabAuthService {
         );
       }
     }
+
+    await this.pruneOldEvents();
   }
 
   async getValidAccessToken(userId: string): Promise<string> {
@@ -238,21 +311,31 @@ export class SchwabAuthService {
 
     const token = await this.getTokenRow(userId);
     if (!token) {
-      throw new UnauthorizedException(
-        'Schwab account is not connected yet. Visit /auth/connect first.',
-      );
+      throw new UnauthorizedException(NOT_CONNECTED_MESSAGE);
     }
 
+    if (this.isNearExpiry(token)) {
+      return this.refreshAccessTokenOnce(userId);
+    }
+
+    return this.useStoredAccessToken(token);
+  }
+
+  private isNearExpiry(token: SchwabToken): boolean {
     const msUntilExpiry = token.accessTokenExpiresAt.getTime() - Date.now();
-    if (msUntilExpiry <= this.config.refreshBufferSeconds * 1000) {
-      return this.refreshAccessTokenOnce(token);
-    }
+    return msUntilExpiry <= this.config.refreshBufferSeconds * 1000;
+  }
 
+  private useStoredAccessToken(token: SchwabToken): string {
     const accessToken = decryptToken(
       token.accessToken,
       this.config.tokenEncryptionKey,
     );
-    this.cacheAccessToken(userId, accessToken, token.accessTokenExpiresAt);
+    this.cacheAccessToken(
+      token.userId,
+      accessToken,
+      token.accessTokenExpiresAt,
+    );
     return accessToken;
   }
 
@@ -262,18 +345,12 @@ export class SchwabAuthService {
    * Schwab can revoke a grant while the access token's `expires_in` clock
    * has time left. Callers that receive `unsupported_token_type` /
    * `invalid_grant` use this once before asking the user to reconnect. A
-   * still-valid refresh token recovers the session; a dead one clears the
-   * row inside `refreshAccessToken`.
+   * still-valid refresh token recovers the session; a dead one is given up
+   * on inside `refreshAccessToken` after repeated refusals.
    */
   async forceRefresh(userId: string): Promise<string> {
     this.cachedAccessTokens.delete(userId);
-    const token = await this.getTokenRow(userId);
-    if (!token) {
-      throw new UnauthorizedException(
-        'Schwab account is not connected yet. Visit /auth/connect first.',
-      );
-    }
-    return this.refreshAccessTokenOnce(token);
+    return this.refreshAccessTokenOnce(userId, true);
   }
 
   /**
@@ -293,37 +370,111 @@ export class SchwabAuthService {
    * Keyed by user id, not global: a single shared promise would resolve one
    * user's `getValidAccessToken` to another user's access token.
    */
-  private async refreshAccessTokenOnce(token: SchwabToken): Promise<string> {
-    const inFlight = this.refreshPromises.get(token.userId);
+  private refreshAccessTokenOnce(
+    userId: string,
+    force = false,
+  ): Promise<string> {
+    const inFlight = this.refreshPromises.get(userId);
     if (inFlight) {
       return inFlight;
     }
 
-    const promise = this.refreshAccessToken(token).finally(() => {
-      this.refreshPromises.delete(token.userId);
+    const promise = this.refreshFromStoredRow(userId, force).finally(() => {
+      this.refreshPromises.delete(userId);
     });
-    this.refreshPromises.set(token.userId, promise);
+    this.refreshPromises.set(userId, promise);
     return promise;
   }
 
-  async getConnectionStatus(userId: string): Promise<{
-    connected: boolean;
-    expiresAt: string | null;
-    accountHash: string | null;
-  }> {
+  /**
+   * Reads the row here, inside the single-flight guard, and redeems what it
+   * finds.
+   *
+   * Callers used to read the row first and pass it in. A caller whose read
+   * was slow could arrive after another refresh had finished and left the
+   * guard, still holding the old row, and redeem a refresh token that had
+   * already been replaced. Schwab refuses that, and one refusal deleted the
+   * login.
+   */
+  private async refreshFromStoredRow(
+    userId: string,
+    force: boolean,
+  ): Promise<string> {
+    const token = await this.getTokenRow(userId);
+    if (!token) {
+      throw new UnauthorizedException(NOT_CONNECTED_MESSAGE);
+    }
+
+    // Another caller refreshed while this one was waiting for the row.
+    if (!force && !this.isNearExpiry(token)) {
+      return this.useStoredAccessToken(token);
+    }
+
+    const refusal = this.refusals.get(userId);
+    if (refusal && Date.now() < refusal.nextAttemptAt) {
+      throw new SchwabRefreshRefusedError(refusal.detail);
+    }
+
+    return this.refreshAccessToken(token);
+  }
+
+  async getConnectionStatus(userId: string): Promise<SchwabConnectionStatus> {
     const token = await this.getTokenRow(userId);
     if (!token) {
       return {
         connected: false,
         expiresAt: null,
         accountHash: null,
+        reauthBy: null,
+        lastRefreshError: await this.lastRefreshError(userId, null),
       };
     }
     return {
-      connected: token.refreshTokenExpiresAt.getTime() > Date.now(),
+      // A stored row is a login that has not been given up on. It is removed
+      // when Schwab keeps refusing it, so the 7-day date is not consulted
+      // here: Schwab has been seen to end a login a little early or late.
+      connected: true,
       expiresAt: token.accessTokenExpiresAt.toISOString(),
       accountHash: await this.resolveAccountHash(userId),
+      reauthBy: token.authorizedAt
+        ? new Date(
+            token.authorizedAt.getTime() + SCHWAB_LOGIN_LIFETIME_MS,
+          ).toISOString()
+        : null,
+      lastRefreshError: await this.lastRefreshError(userId, token),
     };
+  }
+
+  /**
+   * The newest event, when it is a problem and nothing has fixed it since.
+   * Best-effort: a fault reading the log must not break `/auth/status`.
+   */
+  private async lastRefreshError(
+    userId: string,
+    token: SchwabToken | null,
+  ): Promise<{ at: string; message: string } | null> {
+    try {
+      const latest = await this.eventRepository.findOne({
+        where: { userId },
+        order: { createdAt: 'DESC' },
+      });
+      if (!latest || !ERROR_EVENT_KINDS.has(latest.kind)) {
+        return null;
+      }
+      // The row was saved after the problem, so a refresh has worked since.
+      if (
+        token?.updatedAt &&
+        token.updatedAt.getTime() > latest.createdAt.getTime()
+      ) {
+        return null;
+      }
+      return {
+        at: latest.createdAt.toISOString(),
+        message: latest.detail ?? '',
+      };
+    } catch {
+      return null;
+    }
   }
 
   /** There's no per-request caller to supply this on a status-check
@@ -357,37 +508,138 @@ export class SchwabAuthService {
   }
 
   private async refreshAccessToken(token: SchwabToken): Promise<string> {
+    const { userId } = token;
     const refreshToken = decryptToken(
       token.refreshToken,
       this.config.tokenEncryptionKey,
     );
 
+    let tokenResponse: SchwabTokenResponse;
     try {
-      const tokenResponse = await this.requestToken({
+      tokenResponse = await this.requestToken({
         grant_type: 'refresh_token',
         refresh_token: refreshToken,
       });
-
-      await this.persistTokenResponse(token.userId, tokenResponse, token.id);
-      return tokenResponse.access_token;
     } catch (err) {
-      if (classifySchwabAuthFailure(err) === 'dead_refresh') {
-        // Refresh token is permanently dead (revoked/reused/expired) —
-        // nothing will make a subsequent refresh succeed. Clear the row so
-        // `/auth/status` stops reporting a stale "connected: true" for up
-        // to 7 more days and the user is clearly prompted to reconnect via
-        // /auth/connect instead of silently getting no live data.
-        //
-        // Match the nested trader-API shape as well as a bare
-        // `invalid_grant`. Prod 2026-09-28 only logged the nested form, so
-        // the exact `error === 'invalid_grant'` check never cleared the row
-        // and Settings stayed "Connected" while the streamer 400'd.
-        await this.forgetStoredToken(token.userId, token.id);
-        this.logger.error(
-          `Schwab refresh token for user ${token.userId} was rejected as invalid/revoked — cleared stored token, user must reconnect via /auth/connect`,
-        );
+      if (!isRefusedRefresh(err)) {
+        // No usable answer: timeout, 5xx, network. Says nothing about the
+        // login, so it is neither counted nor removed.
+        await this.recordFailedRefresh(userId, err);
+        throw err;
       }
-      throw err;
+      throw await this.handleRefusedRefresh(token, err);
+    }
+
+    await this.persistTokenResponse(userId, tokenResponse, 'refresh', token.id);
+    const hadRefusal = this.refusals.delete(userId);
+    const hadFailure = this.lastFailedEventAt.delete(userId);
+    if (hadRefusal || hadFailure) {
+      await this.recordEvent(userId, 'refresh_recovered', null);
+    }
+    return tokenResponse.access_token;
+  }
+
+  /**
+   * Schwab said no to a refresh.
+   *
+   * One refusal is not proof the login is gone, and removing it on the first
+   * one sent the user back through the consent screen for what may have been
+   * a passing fault. The login is kept and retried a minute apart. It is
+   * given up on after three refusals in a row over at least two minutes, or
+   * at once when the 7-day date has arrived, since that refusal is expected.
+   *
+   * Returns the error to throw.
+   */
+  private async handleRefusedRefresh(
+    token: SchwabToken,
+    err: unknown,
+  ): Promise<Error> {
+    const { userId } = token;
+    const detail = describeSchwabAuthError(err);
+    const now = Date.now();
+    const previous = this.refusals.get(userId);
+    const refusal: RefusalState = {
+      count: (previous?.count ?? 0) + 1,
+      firstAt: previous?.firstAt ?? now,
+      nextAttemptAt: now + REFUSAL_RETRY_MS,
+      detail,
+    };
+
+    const deadlineReached =
+      token.authorizedAt != null &&
+      now >=
+        token.authorizedAt.getTime() +
+          SCHWAB_LOGIN_LIFETIME_MS -
+          LOGIN_DEADLINE_MARGIN_MS;
+    const refusedEnough =
+      refusal.count >= REFUSALS_BEFORE_REAUTH &&
+      now - refusal.firstAt >= REFUSAL_WINDOW_MS;
+
+    if (!deadlineReached && !refusedEnough) {
+      this.refusals.set(userId, refusal);
+      await this.recordEvent(userId, 'refresh_refused', detail);
+      this.logger.warn(
+        `Schwab refused a refresh for user ${userId} (${detail}) — refusal ${refusal.count}, login kept, retrying`,
+      );
+      return new SchwabRefreshRefusedError(detail);
+    }
+
+    this.refusals.delete(userId);
+    // Clear the row so `/auth/status` stops reporting "connected" and the
+    // user is clearly prompted to reconnect via /auth/connect instead of
+    // silently getting no live data.
+    await this.forgetStoredToken(userId, token.id);
+    await this.recordEvent(userId, 'reauth_required', detail);
+    this.logger.error(
+      `Schwab refresh token for user ${userId} was rejected (${detail}) — cleared stored token, user must reconnect via /auth/connect`,
+    );
+    return new SchwabReauthRequiredError(detail);
+  }
+
+  private async recordFailedRefresh(
+    userId: string,
+    err: unknown,
+  ): Promise<void> {
+    const now = Date.now();
+    const last = this.lastFailedEventAt.get(userId) ?? 0;
+    if (now - last < FAILED_EVENT_SPACING_MS) {
+      return;
+    }
+    this.lastFailedEventAt.set(userId, now);
+    await this.recordEvent(
+      userId,
+      'refresh_failed',
+      describeSchwabAuthError(err),
+    );
+  }
+
+  /** Best-effort. The log must never be the reason a login stops working. */
+  private async recordEvent(
+    userId: string,
+    kind: SchwabAuthEventKind,
+    detail: string | null,
+  ): Promise<void> {
+    try {
+      await this.eventRepository.insert({ userId, kind, detail });
+    } catch (err) {
+      this.logger.warn(
+        `Could not record Schwab auth event ${kind} for user ${userId}: ${err?.message}`,
+      );
+    }
+  }
+
+  private async pruneOldEvents(): Promise<void> {
+    const now = Date.now();
+    if (now - this.lastEventPruneAt < AUTH_EVENT_PRUNE_SPACING_MS) {
+      return;
+    }
+    this.lastEventPruneAt = now;
+    try {
+      await this.eventRepository.delete({
+        createdAt: LessThan(new Date(now - AUTH_EVENT_RETENTION_MS)),
+      });
+    } catch (err) {
+      this.logger.warn(`Could not prune Schwab auth events: ${err?.message}`);
     }
   }
 
@@ -398,6 +650,7 @@ export class SchwabAuthService {
     await this.tokenRepository.delete({ id: tokenId });
     this.cachedAccessTokens.delete(userId);
     this.cachedAccountHashes.delete(userId);
+    this.lastFailedEventAt.delete(userId);
   }
 
   private async requestToken(
@@ -426,6 +679,7 @@ export class SchwabAuthService {
   private async persistTokenResponse(
     userId: string,
     tokenResponse: SchwabTokenResponse,
+    source: 'authorization' | 'refresh',
     existingId?: string,
   ): Promise<void> {
     // Schwab rotates the refresh token on every use, so the one we just sent
@@ -436,26 +690,24 @@ export class SchwabAuthService {
     // next refresh would fail with `invalid_grant` days later and far from
     // the cause.
     if (!tokenResponse?.access_token || !tokenResponse?.refresh_token) {
+      const detail =
+        'Schwab token response was missing access_token or refresh_token';
       // The refresh token we just sent is already spent. Leaving the row
       // would keep `/auth/status` at connected:true with a credential that
       // can never work again.
       if (existingId) {
         await this.forgetStoredToken(userId, existingId);
+        await this.recordEvent(userId, 'reauth_required', detail);
         this.logger.error(
           `Schwab token response for user ${userId} omitted the rotated refresh token — cleared stored token, user must reconnect via /auth/connect`,
         );
       }
-      throw new Error(
-        'Schwab token response was missing access_token or refresh_token — the sent refresh token is already spent, so the user must reconnect via /auth/connect',
-      );
+      throw new SchwabReauthRequiredError(detail);
     }
 
     const now = Date.now();
     const accessTokenExpiresAt = new Date(
       now + tokenResponse.expires_in * 1000,
-    );
-    const refreshTokenExpiresAt = new Date(
-      now + REFRESH_TOKEN_TTL_SECONDS * 1000,
     );
 
     const encryptedAccessToken = encryptToken(
@@ -473,7 +725,16 @@ export class SchwabAuthService {
       accessToken: encryptedAccessToken,
       refreshToken: encryptedRefreshToken,
       accessTokenExpiresAt,
-      refreshTokenExpiresAt,
+      // Only the consent screen starts the 7-day clock. A refresh leaves
+      // both dates alone: writing "7 days from now" on every refresh, as
+      // this used to, meant the real date was never known and the desk
+      // could not warn before the login ended.
+      ...(source === 'authorization'
+        ? {
+            authorizedAt: new Date(now),
+            refreshTokenExpiresAt: new Date(now + SCHWAB_LOGIN_LIFETIME_MS),
+          }
+        : {}),
     });
 
     this.cacheAccessToken(

@@ -176,6 +176,8 @@ every subapp, not Schwab-specific — see the bug note below for what that can i
 ```
 
 Old refresh token is invalidated server-side on use (rotation) — always store the new one.
+It lasts 30 days, there is one per signed-in device, and a `401` here is the only reason to
+sign the user out. See section 18a.
 
 ### Email allowlist + user lock (2026-09-04)
 
@@ -256,7 +258,8 @@ VITE_UNDERLYING_SYMBOL=SPY
 > Heading corrected: `/auth/connect` and `/auth/status` are bearer-gated and per user.
 > Only `/auth/callback` is public. See the multi-tenant banner at the top.
 
-- `GET /auth/status` → `{ connected: boolean, expiresAt: string | null, accountHash: string | null }`.
+- `GET /auth/status` → `{ connected: boolean, expiresAt: string | null, accountHash: string | null, reauthBy: string | null, lastRefreshError: { at: string, message: string } | null }`.
+  `reauthBy` and `lastRefreshError` were added 2026-12-23; see section 18b.
   `accountHash` now resolves the same way `GET /orders/accounts` does (dynamic lookup, cached) —
   **`GET /orders/accounts` is still the source of truth** if you need more than the first account,
   but `/auth/status.accountHash` is no longer stale/always-`null` (see Changelog, "auth/status
@@ -1885,8 +1888,71 @@ After 5 s anything unfilled is cancelled. Fills arrive on `order-update` and `ac
 they happen. The Sim lane does not call this endpoint; it fills the planned legs at the ask on the
 desk and counts the same commission.
 
+## 18. Staying signed in (2026-12-23)
+
+Two logins are involved. The desk signs in to this backend, and this backend
+holds each user's Schwab login. Both were ending early.
+
+### 18a. Desk sign-in (`/api/v1/authentication/*`)
+
+No request or response shape changed.
+
+- A refresh token lasts 30 days. Each `refresh-tokens` call returns a new one
+  good for a fresh 30 days, so a desk opened once a month stays signed in.
+  `JWT_REFRESH_TOKEN_TTL` below 30 days is raised to 30 days. The default
+  used to be 24 hours, the same as production's access token. Where that
+  default applied the two expired together, nothing was left to renew with,
+  and the session ended a day after sign-in.
+- One refresh token per signed-in device, up to 10 per user. Past 10 the
+  device that renewed longest ago is dropped. Signing in on a second device no
+  longer ends the first.
+- A refresh token that has just been exchanged is accepted again for 60
+  seconds. Two tabs, or a socket reconnect and a REST call, that send the same
+  token at the same moment are both renewed.
+- `refresh-tokens` answers `401` only when the token itself is refused:
+  expired, signed out, replaced more than 60 seconds ago, or the account may
+  no longer sign in. **Sign the user out on a `401` from `refresh-tokens` and
+  on nothing else.** A network error, `429` or `5xx` means the session is
+  still good: keep it and try again.
+- `POST /authentication/sign-out` ends the calling device's session only.
+  Locking a user, admin force sign-out and deleting a user still end every
+  session.
+- Access tokens carry a new claim, `sid`. It names the device's session for
+  sign-out. Nothing on the frontend needs to read it.
+
+### 18b. Schwab login (`GET /auth/status`)
+
+```ts
+{
+  connected: boolean
+  expiresAt: string | null     // when the 30-minute access token ends, not the login
+  accountHash: string | null
+  reauthBy: string | null      // NEW: when Schwab ends this login
+  lastRefreshError: { at: string; message: string } | null   // NEW
+}
+```
+
+- Schwab ends a login 7 days after the user went through its consent screen.
+  Refreshing does not extend it and there is no longer option. `reauthBy` is
+  that date. It is `null` when not connected, and for a login authorized
+  before 2026-12-23, whose start was never stored: reconnect once and it is
+  known from then on.
+- `connected` is `true` while a login is stored. It turns `false` when the
+  backend gives up on it, not when `reauthBy` passes.
+- One refused refresh no longer removes the login. It is retried a minute
+  apart and removed after three refusals in a row over at least two minutes,
+  or at the first refusal once `reauthBy` has arrived. During the retries
+  Schwab-backed calls answer `503` with `Schwab refused to renew the login`.
+- `lastRefreshError` is the most recent refresh problem that nothing has
+  cleared since, with Schwab's status and error text. After the backend gives
+  up it says why: `connected: false` with a `lastRefreshError`.
+- Every connect, refusal, failed refresh, recovery and give-up is written to
+  `schwab_auth_events` (user, kind, Schwab's error text, time; no tokens),
+  kept 60 days.
+
 ## Changelog
 
+- **2026-12-23 (staying signed in)**: Refresh tokens last 30 days, one per device, and a just-replaced one is accepted for 60 seconds. `refresh-tokens` answers `401` only for a refused token, so sign out on that and nothing else. `sign-out` ends the calling device only. `GET /auth/status` adds `reauthBy` (Schwab's 7-day date) and `lastRefreshError`. One refused Schwab refresh no longer removes the login. See section 18.
 - **2026-12-22 (new desk)**: expirations out to 120 days; `subscribe-option-chart` takes up to four contracts; `fast-execute` accepts `duration` for stops that rest until cancelled and `GET /orders/working` reaches back past today; `GET /orders/up-down/plan` and `POST /orders/up-down` (section 17).
 - **2026-12-22 (order speed)**: `POST /orders/close` cancels the working stop and sells in one call. Nest caches each user's linked accounts for five minutes, so an order is one Schwab round trip where it was two. Order responses add `receivedAt` and `acceptedAt`. A just-placed order is read every 300 ms until it is final, then `order-update` and `account-snapshot` go out at once.
 - **2026-11-02 (Saturday search before a pull request)**: `yarn bot:backtest --from` requests one `etDateKey` at a time. A wide fixture URL was crashing the dyno. The Saturday job replays the trainer the same way, holds out the last two sessions, and writes `bot_search_ledger` even when nothing wins. It does not start the review agent on a week no candidate beat the book. A merged proposal still applies the six sell numbers to both bots. A winning rule list, cooldown, or entry-window end (`11:00`, `12:00`, `13:00`) is written to the trainer only. No new desk route.
