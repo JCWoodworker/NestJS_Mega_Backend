@@ -1899,10 +1899,9 @@ No request or response shape changed.
 
 - A refresh token lasts 30 days. Each `refresh-tokens` call returns a new one
   good for a fresh 30 days, so a desk opened once a month stays signed in.
-  `JWT_REFRESH_TOKEN_TTL` below 30 days is raised to 30 days. The default
-  used to be 24 hours, the same as production's access token. Where that
-  default applied the two expired together, nothing was left to renew with,
-  and the session ended a day after sign-in.
+  `JWT_REFRESH_TOKEN_TTL` below 30 days is raised to 30 days. Production and
+  preprod set it to 7 days (and the access token to 24 hours), so a desk left
+  alone for a week was signed out whatever else happened.
 - One refresh token per signed-in device, up to 10 per user. Past 10 the
   device that renewed longest ago is dropped. Signing in on a second device no
   longer ends the first.

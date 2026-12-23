@@ -46,6 +46,7 @@ import { SchwabStreamerPool } from '@schwab/streaming/schwab-streamer-pool.servi
 import { expandCompletedMinutes, pushPriceBar } from './bot-v2-bars.util';
 import { sameTrainerUnderlying, v2ConfigVersion } from './bot-v2-config.util';
 import { resolveTrainerExpiration } from './bot-v2-expiration.util';
+import { runFeedCallback } from './bot-v2-listener.util';
 import { disasterStopBid, profitLockFromSettings } from './bot-v2-profit-lock.util';
 import {
   directionMatchesTrend,
@@ -186,21 +187,34 @@ export class BotV2EngineService implements OnModuleInit, OnModuleDestroy {
     await this.standDown(userId, reason);
   }
 
+  /** One feed callback for one user. A failure is logged, not thrown. */
+  private react(userId: string, what: string, run: () => Promise<void>): void {
+    runFeedCallback(
+      () => runAsUser(userId, run),
+      (err) =>
+        this.logger.warn(
+          `v2 ${what} handling failed for user ${userId}: ${
+            err instanceof Error ? err.message : String(err)
+          }`,
+        ),
+    );
+  }
+
   private onOptionTicks = (userId: string, ticks: OptionTick[]): void => {
     const receivedAt = Date.now();
-    void runAsUser(userId, () => this.onTicks(userId, ticks, receivedAt));
+    this.react(userId, 'quote', () => this.onTicks(userId, ticks, receivedAt));
   };
 
   private onUnderlyingPrice = (
     userId: string,
     payload: UnderlyingPricePayload,
   ): void => {
-    void runAsUser(userId, () => this.onSpot(userId, payload));
+    this.react(userId, 'spot price', () => this.onSpot(userId, payload));
   };
 
   private onChartCandle = (userId: string, candle?: ChartCandlePayload): void => {
     if (!candle || candle.assetType !== 'EQUITY') return;
-    void runAsUser(userId, () => this.onMinute(userId, candle));
+    this.react(userId, 'minute bar', () => this.onMinute(userId, candle));
   };
 
   private async onTicks(

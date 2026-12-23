@@ -3,12 +3,10 @@ import { registerAs } from '@nestjs/config';
 /**
  * 30 days, and the shortest a renewal token is allowed to be.
  *
- * The renewal token used to default to 24 hours, and production sets the
- * access token to 24 hours. Issued together with the same lifetime, they end
- * together: by the time the access token needs renewing, the token that
- * renews it has expired too, and the session ends a day after sign-in. A
- * setting below this is raised to it, so the renewal token always outlives
- * the access token.
+ * A setting below this is raised to it. Production and preprod set 7 days
+ * (read 2026-12-23), and the default used to be 24 hours, the same as the
+ * access token there: a renewal token that ends with the access token
+ * leaves nothing to renew with.
  */
 export const MIN_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 
